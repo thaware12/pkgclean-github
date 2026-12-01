@@ -1,0 +1,19 @@
+# pkgclean 0.6.2 TUI configuration
+# Drop custom theme files into: /home/codex/.config/pkgclean/themes/*.toml
+
+theme = "btop-crimson"
+default_view = "apps"       # apps | explicit | all
+default_sort = "name"       # name | size | source
+embed_runner = true         # true = run actions inside TUI, false = classic terminal
+
+# Optional inline overrides (take priority over active theme):
+# [colors]
+# bg = "default"            # "default" (transparent) or #RRGGBB or 0..255
+# row_cur_bg = "#870000"
+# hotkey = "#d75f5f"
+#
+# [style]
+# box = "rounded"           # rounded | sharp | double | heavy | ascii
+# meter = "braille"         # braille | blocks | bars | dots
+# notch = true              # btop-style frame notches
+# show_dashboard = true

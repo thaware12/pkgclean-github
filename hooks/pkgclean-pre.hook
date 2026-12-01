@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = pkgclean: recording leftover-cleanup hints
+When = PreTransaction
+Exec = /usr/local/bin/pkgclean --hook-pre
+NeedsTargets

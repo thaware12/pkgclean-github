@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=pkgclean
+GenericName=Package & Leftover Cleaner
+Comment=Clean-uninstall manager and system junk audit TUI
+Exec=kitty --class pkgclean --title pkgclean -e pkgclean
+Icon=pkgclean
+StartupWMClass=pkgclean
+Terminal=false
+Categories=System;Utility;ConsoleOnly;
+Keywords=pacman;uninstall;clean;audit;bloat;

@@ -1,0 +1,2180 @@
+#!/usr/bin/env bash
+# pkgclean 0.6.2 - clean-uninstall helper + interactive TUI launcher for Arch/CachyOS
+#
+#   pkgclean                         open interactive TUI application browser
+#   pkgclean rm NAME|FILE.AppImage   remove an app, clean leftovers, report kept deps
+#   pkgclean review                  clean leftovers of packages removed with pacman/paru/yay
+#   pkgclean scan NAME...            just look for leftovers matching these names
+#   pkgclean inspect-deps PKG        inspect dependencies of a Pacman/Foreign package
+#   pkgclean pending-count           print count of unseen leftover items from hook records
+#   pkgclean purge-seen              delete already-reviewed hook records from /var/lib/pkgclean/pending
+#
+# Options: -n, --dry-run   read-only preview (no state writes, no sudo, no deletions)
+#          --rm            delete permanently instead of moving to trash
+#
+# Concurrency note: repeated checks of /var/lib/pacman/db.lck are best-effort and cannot
+# be atomic with filesystem actions; avoid running concurrent Pacman transactions.
+
+set -uo pipefail
+
+VERSION=0.6.2
+SELF_PATH=$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")
+TUI_SCRIPT=${PKGCLEAN_TUI:-/usr/local/lib/pkgclean-tui.py}
+FIXED_PENDING_PARENT=/var/lib/pkgclean
+FIXED_PENDING_DIR=/var/lib/pkgclean/pending
+PACMAN_LOCK=/var/lib/pacman/db.lck
+if [[ ${PKGCLEAN_DEV_ALLOW_OVERRIDE:-0} == 1 && -n ${PKGCLEAN_PENDING:-} ]]; then
+  PENDING_DIR=$PKGCLEAN_PENDING
+else
+  PENDING_DIR=$FIXED_PENDING_DIR
+fi
+TTY=${PKGCLEAN_TTY:-/dev/tty}
+KEPT_LIMIT=${KEPT_LIMIT:-30}
+DEP_DEPTH=${DEP_DEPTH:-1}
+[[ $DEP_DEPTH =~ ^[0-9]+$ ]] || DEP_DEPTH=1
+HOME_REAL=''
+STATE_DIR=''
+SEEN_FILE=''
+DRY=0
+HARD=0
+SCAN_ERR=0
+FOUND=()
+REL=()
+SKIPPED=()
+declare -A WANT=()
+declare -A SESSION_SEEN=()
+declare -A FP_APPS=()
+declare -A AM_APPS=()
+declare -A AI_APPS=()
+FP_QUERY_ERR=0
+AM_QUERY_ERR=0
+
+GENERIC=" env sh bash zsh fish dash python python3 node nodejs java electron perl ruby wine flatpak appimage xdg-open dbus-launch systemctl "
+
+die()  { printf 'pkgclean: %s\n' "$*" >&2; exit 1; }
+note() { printf '%s\n' "$*"; }
+run()  { if (( DRY )); then printf '[dry-run] %s\n' "$*"; else "$@"; fi; }
+
+# Read-only check for an active Pacman transaction lock (never creates or modifies it).
+# Best-effort protection; not atomic against a transaction starting immediately after the check.
+pacman_locked() { [[ -e $PACMAN_LOCK ]]; }
+
+# Display-only escaping for terminal safety; raw paths stay untouched for filesystem operations.
+disp_path() {
+  local s=$1
+  if [[ $s == *[[:cntrl:]]* || $s == *$'\x1b'* || $s == *$'\xc2\x9b'* ]]; then
+    LC_ALL=C printf '%q' "$s"
+  else
+    printf '%s' "$s"
+  fi
+}
+
+valid_name()      { [[ $1 =~ ^[a-z0-9._+-]{2,}$ ]]; }
+valid_pkg()       { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9@._+-]*$ ]]; }
+valid_icon_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && $1 != *..* ]]; }
+is_generic()      { [[ $GENERIC == *" $1 "* ]]; }
+
+# Case-insensitive top-level $HOME entries never offered for deletion.
+is_protected_home_entry() {
+  local entry=${1,,}
+  case $entry in
+    .ssh|.gnupg|.pki|.password-store|.local|.config|.cache|.var|\
+    .zshrc|.bashrc|.bash_profile|.profile|.zprofile|.zshenv|\
+    .inputrc|.gitconfig|.xresources|\
+    downloads|documents|pictures|music|videos|desktop)
+      return 0 ;;
+  esac
+  return 1
+}
+
+# Canonical path check: blocks personal folders, Trash, and sensitive dirs anywhere under $HOME.
+# Does not block children of ~/.config, ~/.cache, or ~/.local (other than Trash).
+is_protected_path() {
+  local real_p=$1 rel lower
+  [[ $real_p == "$HOME_REAL"/* ]] || return 0
+  rel=${real_p#"$HOME_REAL/"}
+  lower="/${rel,,}/"
+  case $lower in
+    */downloads/*|*/documents/*|*/pictures/*|*/videos/*|*/music/*|*/desktop/*|\
+    */.local/share/trash/*|*/.ssh/*|*/.gnupg/*|*/.pki/*|*/.password-store/*)
+      return 0 ;;
+  esac
+  return 1
+}
+
+# Blocks deleting protected top-level $HOME entries directly (e.g., ~/.config, ~/.local, ~/.zshrc).
+is_protected_top_level_target() {
+  local real_p=$1 rel
+  [[ $real_p == "$HOME_REAL"/* ]] || return 0
+  rel=${real_p#"$HOME_REAL/"}
+  [[ $rel != */* ]] && is_protected_home_entry "$rel"
+}
+
+# Print the mount target containing path p (uses findmnt with /proc/self/mountinfo fallback).
+mount_root_of() {
+  local p=$1 out
+  if command -v findmnt >/dev/null 2>&1; then
+    if out=$(findmnt -no TARGET --target "$p" 2>/dev/null) && [[ -n $out ]]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  if [[ -r /proc/self/mountinfo ]]; then
+    awk -v p="$p" '
+      BEGIN { best = "" }
+      {
+        t = $5
+        gsub(/\\040/, " ", t); gsub(/\\011/, "\t", t)
+        gsub(/\\012/, "\n", t); gsub(/\\134/, "\\", t)
+        if (p == t || (t == "/" && substr(p, 1, 1) == "/") || index(p, t "/") == 1) {
+          if (length(t) > length(best)) best = t
+        }
+      }
+      END { if (best != "") print best }
+    ' /proc/self/mountinfo 2>/dev/null
+  fi
+}
+
+# Returns 0 (refuse) if real_p is on a different/nested mount from HOME_REAL,
+# is itself a mount point, or contains any nested mount point. Fails closed if stat fails.
+is_or_contains_mount() {
+  local real_p=$1 home_dev path_dev home_mnt path_mnt target
+  home_dev=$(stat -c '%d' -- "$HOME_REAL" 2>/dev/null) || return 0
+  path_dev=$(stat -c '%d' -- "$real_p" 2>/dev/null) || return 0
+  [[ $home_dev == "$path_dev" ]] || return 0
+
+  home_mnt=$(mount_root_of "$HOME_REAL")
+  path_mnt=$(mount_root_of "$real_p")
+  if [[ -n $home_mnt && -n $path_mnt && $home_mnt != "$path_mnt" ]]; then
+    return 0
+  fi
+
+  if command -v mountpoint >/dev/null 2>&1; then
+    mountpoint -q -- "$real_p" && return 0
+  fi
+
+  if [[ -r /proc/self/mountinfo ]]; then
+    while IFS= read -r -d '' target; do
+      [[ $target == "$real_p" || $target == "$real_p/"* ]] && return 0
+    done < <(
+      awk '{
+        t = $5
+        gsub(/\\040/, " ", t)
+        gsub(/\\011/, "\t", t)
+        gsub(/\\012/, "\n", t)
+        gsub(/\\134/, "\\", t)
+        printf "%s\0", t
+      }' /proc/self/mountinfo 2>/dev/null
+    )
+  fi
+  return 1
+}
+
+# Validate HOME and initial STATE_DIR strictly (never default to /tmp or write outside HOME).
+init_home() {
+  local state_cand
+  [[ -n ${HOME:-} ]] || die "HOME is not set."
+  HOME_REAL=$(readlink -f -- "$HOME" 2>/dev/null) || die "cannot resolve HOME: $(disp_path "$HOME")"
+  [[ -d $HOME_REAL && $HOME_REAL != '/' ]] || die "unsafe HOME path: $(disp_path "$HOME_REAL")"
+
+  if [[ -n ${XDG_STATE_HOME:-} && $XDG_STATE_HOME == /* ]]; then
+    state_cand=$(readlink -m -- "$XDG_STATE_HOME" 2>/dev/null || printf '')
+  else
+    state_cand=''
+  fi
+
+  if [[ -n $state_cand && $state_cand == "$HOME_REAL"/* ]] && ! is_protected_path "$state_cand"; then
+    STATE_DIR="$state_cand/pkgclean"
+  else
+    [[ -z ${XDG_STATE_HOME:-} ]] || note "pkgclean: XDG_STATE_HOME is outside HOME or protected; using ~/.local/state/pkgclean."
+    STATE_DIR="$HOME_REAL/.local/state/pkgclean"
+  fi
+}
+
+# Read-only validation of STATE_DIR and seen file (never creates directories or files).
+validate_seen_readonly() {
+  local real_state real_seen
+  SEEN_FILE=''
+  [[ -e $STATE_DIR || -L $STATE_DIR ]] || return 0
+  [[ ! -L $STATE_DIR ]] || die "refusing to read symlinked state directory: $(disp_path "$STATE_DIR")"
+  real_state=$(readlink -f -- "$STATE_DIR" 2>/dev/null) || die "cannot resolve state directory: $(disp_path "$STATE_DIR")"
+  if [[ $real_state != "$HOME_REAL"/* ]] || is_protected_path "$real_state"; then
+    die "refusing to read state outside HOME or inside a protected folder: $(disp_path "$real_state")"
+  fi
+  [[ -e "$real_state/seen" || -L "$real_state/seen" ]] || return 0
+  [[ ! -L "$real_state/seen" && -f "$real_state/seen" && -r "$real_state/seen" ]] || die "refusing to read unsafe or unreadable seen file: $(disp_path "$real_state/seen")"
+  real_seen=$(readlink -f -- "$real_state/seen" 2>/dev/null) || die "cannot resolve seen file."
+  if [[ $real_seen != "$HOME_REAL"/* ]] || is_protected_path "$real_seen"; then
+    die "refusing to read seen file outside HOME or inside a protected folder: $(disp_path "$real_seen")"
+  fi
+  SEEN_FILE=$real_seen
+}
+
+# Resolve and validate the final STATE_DIR and seen file immediately before writing.
+# Nonfatal: prints error to stderr and returns 1 so callers can finish reporting.
+ensure_state_dir() {
+  local real_state real_seen
+  real_state=$(readlink -m -- "$STATE_DIR" 2>/dev/null) || {
+    printf 'pkgclean: error: cannot resolve state directory: %s\n' "$(disp_path "$STATE_DIR")" >&2
+    return 1
+  }
+  if [[ $real_state != "$HOME_REAL"/* ]] || is_protected_path "$real_state"; then
+    printf 'pkgclean: error: refusing to write state outside HOME or inside a protected folder: %s\n' "$(disp_path "$real_state")" >&2
+    return 1
+  fi
+  if [[ -L $STATE_DIR ]]; then
+    printf 'pkgclean: error: refusing to use symlinked state directory: %s\n' "$(disp_path "$STATE_DIR")" >&2
+    return 1
+  fi
+  if ! mkdir -p -- "$real_state" 2>/dev/null; then
+    printf 'pkgclean: error: cannot create state directory: %s\n' "$(disp_path "$real_state")" >&2
+    return 1
+  fi
+  STATE_DIR=$real_state
+  real_seen=$(readlink -m -- "$STATE_DIR/seen" 2>/dev/null) || {
+    printf 'pkgclean: error: cannot resolve seen file.\n' >&2
+    return 1
+  }
+  if [[ $real_seen != "$HOME_REAL"/* ]] || is_protected_path "$real_seen" || [[ -L "$STATE_DIR/seen" ]]; then
+    printf 'pkgclean: error: refusing to write unsafe seen file: %s\n' "$(disp_path "$STATE_DIR/seen")" >&2
+    return 1
+  fi
+  if ! touch -- "$STATE_DIR/seen" 2>/dev/null; then
+    printf 'pkgclean: error: cannot write seen file: %s\n' "$(disp_path "$STATE_DIR/seen")" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Validate an XDG directory is inside canonical $HOME and not inside a protected folder.
+safe_xdg_dir() {
+  local dir=$1 real_d
+  [[ -d $dir ]] || return 1
+  real_d=$(readlink -f -- "$dir" 2>/dev/null) || return 1
+  [[ $real_d == "$HOME_REAL"/* ]] || return 1
+  is_protected_path "$real_d" && return 1
+  printf '%s\n' "$real_d"
+}
+
+# Validate a root-owned, non-symlink, non-group/world-writable directory for privileged hooks.
+check_root_dir_safe() {
+  local d=$1 uid mode
+  [[ ! -L $d ]] || return 1
+  if [[ -e $d ]]; then
+    [[ -d $d ]] || return 1
+    read -r uid mode < <(stat -c '%u %a' -- "$d" 2>/dev/null) || return 1
+    [[ $uid == 0 ]] || return 1
+    (( (8#$mode & 8#022) == 0 )) || return 1
+  else
+    install -d -m 755 -o 0 -g 0 -- "$d" 2>/dev/null || return 1
+  fi
+  return 0
+}
+
+# Validate PENDING_DIR for non-root readers (ownership, permissions, readability, traversal).
+# Returns: 0 = safe & accessible, 1 = genuinely missing, 2 = unsafe or inaccessible.
+validate_pending_dir_reader() {
+  local uid mode
+  if [[ $PENDING_DIR == "$FIXED_PENDING_DIR" ]]; then
+    [[ -e $FIXED_PENDING_PARENT || -L $FIXED_PENDING_PARENT ]] || return 1
+    if [[ -L $FIXED_PENDING_PARENT || ! -d $FIXED_PENDING_PARENT ]]; then
+      printf 'pkgclean: refusing unsafe pending parent directory: %s\n' "$FIXED_PENDING_PARENT" >&2
+      return 2
+    fi
+    if [[ ! -x $FIXED_PENDING_PARENT ]]; then
+      printf 'pkgclean: cannot traverse pending parent directory: %s\n' "$FIXED_PENDING_PARENT" >&2
+      return 2
+    fi
+    read -r uid mode < <(stat -c '%u %a' -- "$FIXED_PENDING_PARENT" 2>/dev/null) || return 2
+    if [[ $uid != 0 ]] || (( (8#$mode & 8#022) != 0 )); then
+      printf 'pkgclean: refusing unsafe ownership/permissions on: %s\n' "$FIXED_PENDING_PARENT" >&2
+      return 2
+    fi
+
+    [[ -e $FIXED_PENDING_DIR || -L $FIXED_PENDING_DIR ]] || return 1
+    if [[ -L $FIXED_PENDING_DIR || ! -d $FIXED_PENDING_DIR ]]; then
+      printf 'pkgclean: refusing unsafe pending directory: %s\n' "$FIXED_PENDING_DIR" >&2
+      return 2
+    fi
+    if [[ ! -r $FIXED_PENDING_DIR || ! -x $FIXED_PENDING_DIR ]]; then
+      printf 'pkgclean: cannot read or traverse pending directory: %s\n' "$FIXED_PENDING_DIR" >&2
+      return 2
+    fi
+    read -r uid mode < <(stat -c '%u %a' -- "$FIXED_PENDING_DIR" 2>/dev/null) || return 2
+    if [[ $uid != 0 ]] || (( (8#$mode & 8#022) != 0 )); then
+      printf 'pkgclean: refusing unsafe ownership/permissions on: %s\n' "$FIXED_PENDING_DIR" >&2
+      return 2
+    fi
+    return 0
+  fi
+
+  # Explicit dev-only override mode (PKGCLEAN_DEV_ALLOW_OVERRIDE=1)
+  [[ -e $PENDING_DIR || -L $PENDING_DIR ]] || return 1
+  if [[ -L $PENDING_DIR || ! -d $PENDING_DIR ]]; then
+    printf 'pkgclean: refusing unsafe dev pending directory: %s\n' "$(disp_path "$PENDING_DIR")" >&2
+    return 2
+  fi
+  if [[ ! -r $PENDING_DIR || ! -x $PENDING_DIR ]]; then
+    printf 'pkgclean: cannot read or traverse dev pending directory: %s\n' "$(disp_path "$PENDING_DIR")" >&2
+    return 2
+  fi
+  read -r mode < <(stat -c '%a' -- "$PENDING_DIR" 2>/dev/null) || return 2
+  if (( (8#$mode & 8#002) != 0 )); then
+    printf 'pkgclean: refusing world-writable dev pending directory: %s\n' "$(disp_path "$PENDING_DIR")" >&2
+    return 2
+  fi
+  return 0
+}
+
+# Validates ownership & safe write permissions for in-flight .tmp.* files (allows 0600 before chmod).
+staging_tmp_safe() {
+  local f=$1 uid mode
+  [[ -f $f && ! -L $f ]] || return 1
+  if [[ $PENDING_DIR == "$FIXED_PENDING_DIR" ]]; then
+    read -r uid mode < <(stat -c '%u %a' -- "$f" 2>/dev/null) || return 1
+    [[ $uid == 0 ]] || return 1
+    (( (8#$mode & 8#022) == 0 )) || return 1
+  else
+    read -r mode < <(stat -c '%a' -- "$f" 2>/dev/null) || return 1
+    (( (8#$mode & 8#002) == 0 )) || return 1
+  fi
+  return 0
+}
+
+# Validates readability, ownership, and permissions for finalized .ready and staged .pre records.
+pending_file_safe() {
+  local f=$1
+  [[ -r $f ]] || return 1
+  staging_tmp_safe "$f"
+}
+
+pending_id_to_pkg() {
+  local base=$1
+  base=${base%.ready}
+  base=${base%.pre}
+  local tmp=${base#*.}
+  printf '%s' "${tmp%.*}"
+}
+
+has_tty() { [[ -r $TTY && -w $TTY ]]; }
+
+ask() {
+  local ans
+  if ! has_tty; then printf '__NO_TTY__'; return 1; fi
+  if ! read -r -p "$1" ans <"$TTY"; then printf 'q'; return 1; fi
+  printf '%s' "$ans"
+}
+
+# ---------------------------------------------------------------- name hints
+desktop_entry_icon() {
+  local f=$1 in_e=0 line
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    if [[ $line == "[Desktop Entry]" ]]; then in_e=1; continue; fi
+    if [[ $line == "["* ]]; then in_e=0; continue; fi
+    if (( in_e )) && [[ $line == Icon=* ]]; then
+      printf '%s\n' "${line#Icon=}"
+      return 0
+    fi
+  done <"$f" 2>/dev/null
+}
+
+desktop_exec_tokens() {
+  awk '
+    /^\[Desktop Entry\]/ { in_entry = 1; next }
+    /^\[/                { in_entry = 0; next }
+    !in_entry            { next }
+    /^Exec=/ && !done {
+      done = 1
+      s = substr($0, 6)
+      nt = 0; tok = ""; q = ""; len = length(s)
+      for (i = 1; i <= len; i++) {
+        c = substr(s, i, 1)
+        if (q != "") {
+          if (c == "\\" && q == "\"" && i < len) { i++; tok = tok substr(s, i, 1) }
+          else if (c == q) { q = "" }
+          else { tok = tok c }
+        } else {
+          if (c == "\"" || c == "'\''") { q = c }
+          else if (c == "\\" && i < len) { i++; tok = tok substr(s, i, 1) }
+          else if (c ~ /[[:space:]]/) { if (tok != "") { nt++; toks[nt] = tok; tok = "" } }
+          else { tok = tok c }
+        }
+      }
+      if (tok != "") { nt++; toks[nt] = tok }
+      for (i = 1; i <= nt; i++) printf "%s\0", toks[i]
+    }
+  ' "$1" 2>/dev/null
+}
+
+desktop_exec_matches_file() {
+  local desktop=$1 target=$2 tok tok_real
+  while IFS= read -r -d '' tok; do
+    [[ -n $tok ]] || continue
+    [[ $tok == "$target" ]] && return 0
+    if [[ $tok == /* && -e $tok ]]; then
+      tok_real=$(readlink -f -- "$tok" 2>/dev/null) || continue
+      [[ $tok_real == "$target" ]] && return 0
+    fi
+  done < <(desktop_exec_tokens "$desktop")
+  return 1
+}
+
+desktop_hints() {
+  local tok base in_env=0 skip_next=0
+  awk '
+    /^\[Desktop Entry\]/ { in_entry = 1; next }
+    /^\[/                { in_entry = 0; next }
+    in_entry && /^StartupWMClass=/ {
+      val = substr($0, 16)
+      gsub(/^["'\'']|["'\'']$/, "", val)
+      if (val != "") print val
+    }
+  ' "$1" 2>/dev/null
+
+  while IFS= read -r -d '' tok; do
+    if (( skip_next )); then skip_next=0; continue; fi
+    [[ -n $tok ]] || continue
+    [[ $tok =~ ^%[fFuUdDnNickvm]$ ]] && continue
+    base=${tok##*/}
+    if (( ! in_env )) && [[ $base == "env" ]]; then
+      in_env=1
+      continue
+    fi
+    [[ $tok =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] && continue
+    if (( in_env )) && [[ $tok == -* ]]; then
+      if [[ $tok == "--" ]]; then in_env=0; continue; fi
+      if [[ $tok == "-u" || $tok == "-C" || $tok == "-S" ]]; then skip_next=1; fi
+      continue
+    fi
+    [[ -n $base ]] && printf '%s\n' "$base"
+    break
+  done < <(desktop_exec_tokens "$1")
+}
+
+candidate_names() {
+  local pkg=$1 f n
+  {
+    printf '%s\n' "$pkg"
+    sed -E 's/-(bin|git|hg|svn|appimage|nightly|beta|dev|stable)$//' <<<"$pkg"
+    while IFS= read -r f; do
+      case $f in
+        /usr/bin/?*[!/])
+          n=${f##*/}
+          (( ${#n} >= 3 )) && printf '%s\n' "$n" ;;
+        /usr/share/applications/*.desktop)
+          n=${f##*/}; n=${n%.desktop}
+          printf '%s\n' "$n"
+          [[ $n == *.*.* ]] && printf '%s\n' "${n##*.}"
+          [[ -r $f ]] && desktop_hints "$f" ;;
+      esac
+    done < <(pacman -Qlq -- "$pkg" 2>/dev/null)
+  } | LC_ALL=C tr 'A-Z' 'a-z' | grep -E '^[a-z0-9._+-]{2,}$' | sort -u
+}
+
+# Tri-state: 0 = installed, 1 = genuinely not installed, 2 = query failed / pacman missing
+pacman_has_exact() {
+  local pkg=$1 err rc=0
+  command -v pacman >/dev/null 2>&1 || return 2
+  err=$(LC_ALL=C pacman -Q -- "$pkg" 2>&1 >/dev/null) || rc=$?
+  (( rc == 0 )) && return 0
+  if (( rc == 1 )) && [[ $err == *"was not found"* ]]; then
+    return 1
+  fi
+  return 2
+}
+
+# Build a fresh snapshot of installed Flatpak, AppMan, and standalone AppImage apps.
+# Fails closed (FP_QUERY_ERR / AM_QUERY_ERR) if an installed source cannot be queried.
+refresh_cross_source_cache() {
+  local scope out id nm l leaf nml first tok base
+  local apps_dir ai_real ai_f ai_base ai_stem ud d
+  local -a ai_files=()
+  FP_APPS=(); AM_APPS=(); AI_APPS=()
+  FP_QUERY_ERR=0; AM_QUERY_ERR=0
+
+  if command -v flatpak >/dev/null 2>&1; then
+    for scope in --user --system; do
+      if out=$(flatpak list --app "$scope" --columns=application,name 2>/dev/null); then
+        while IFS=$'\t' read -r id nm; do
+          [[ -n $id ]] || continue
+          l=${id,,}
+          FP_APPS[$l]="$id ($scope)"
+          leaf=${l##*.}
+          [[ -n $leaf ]] && FP_APPS[$leaf]="$id ($scope)"
+          if [[ -n ${nm:-} ]]; then
+            nml=${nm,,}
+            FP_APPS[$nml]="$id ($scope)"
+            FP_APPS[${nml//[[:space:]]/}]="$id ($scope)"
+            FP_APPS[${nml//[[:space:]]/-}]="$id ($scope)"
+            first=${nml%%[[:space:]]*}
+            if (( ${#first} >= 3 )) && ! is_generic "$first"; then
+              FP_APPS[$first]="$id ($scope)"
+            fi
+          fi
+        done <<<"$out"
+      else
+        FP_QUERY_ERR=1
+      fi
+    done
+  else
+    local fp_dir
+    for fp_dir in "$HOME_REAL/.var" "$HOME_REAL/.var/app" "$HOME_REAL/.local/share/flatpak" "$HOME_REAL/.local/share/flatpak/app" "/var/lib/flatpak" "/var/lib/flatpak/app"; do
+      if [[ -L $fp_dir ]]; then
+        FP_QUERY_ERR=1
+        break
+      fi
+    done
+    if (( ! FP_QUERY_ERR )); then
+      for fp_dir in "$HOME_REAL/.var/app" "$HOME_REAL/.local/share/flatpak/app" "/var/lib/flatpak/app"; do
+        if [[ -d $fp_dir && -n $(find "$fp_dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]; then
+          FP_QUERY_ERR=1
+          break
+        fi
+      done
+    fi
+  fi
+
+  if command -v appman >/dev/null 2>&1; then
+    if out=$(appman -f --byname 2>/dev/null); then
+      while IFS= read -r tok; do
+        [[ -n $tok ]] || continue
+        AM_APPS[$tok]=$tok
+        base=$(sed -E 's/-(bin|git|hg|svn|appimage|nightly|beta|dev|stable)$//' <<<"$tok")
+        [[ -n $base ]] && AM_APPS[$base]=$tok
+      done < <(
+        printf '%s\n' "$out" | strip_ansi | awk '
+          {
+            sub(/^[[:space:]]*[◆•][[:space:]]+/, "")
+            if ($0 == "" || $0 ~ /^[-=─│┌└]/) next
+            t = tolower($1)
+            if (t == "appname" || t == "name" || t == "application" || t == "total" || t == "installed") next
+            if (t ~ /^[a-z0-9][a-z0-9@._+-]*$/) print t
+          }
+        '
+      )
+    else
+      AM_QUERY_ERR=1
+    fi
+  else
+    local am_cfg_xdg="${XDG_CONFIG_HOME:-$HOME_REAL/.config}/appman"
+    if [[ -e $am_cfg_xdg || -L $am_cfg_xdg || -e "$HOME_REAL/.config/appman" || -L "$HOME_REAL/.config/appman" ]]; then
+      AM_QUERY_ERR=1
+    fi
+  fi
+
+  apps_dir="$HOME_REAL/Applications"
+  if [[ -d $apps_dir && ! -L $apps_dir ]]; then
+    ai_real=$(readlink -f -- "$apps_dir" 2>/dev/null || printf '')
+    if [[ -n $ai_real && $ai_real == "$HOME_REAL"/* ]] && ! is_protected_path "$ai_real"; then
+      while IFS= read -r -d '' ai_f; do
+        [[ -f $ai_f && ! -L $ai_f ]] && ai_files+=("$ai_f")
+      done < <(find "$ai_real" -xdev -mindepth 1 -maxdepth 2 -type f -iname '*.appimage' -print0 2>/dev/null)
+    fi
+  fi
+
+  if ud=$(safe_xdg_dir "${XDG_DATA_HOME:-$HOME_REAL/.local/share}") && [[ -d "$ud/applications" ]]; then
+    while IFS= read -r -d '' d; do
+      [[ -f $d && ! -L $d ]] || continue
+      while IFS= read -r -d '' tok; do
+        if [[ ${tok,,} == *.appimage && -f $tok && ! -L $tok ]]; then
+          ai_files+=("$tok")
+          break
+        fi
+      done < <(desktop_exec_tokens "$d")
+    done < <(find "$ud/applications" -xdev -maxdepth 1 -type f -name '*.desktop' -print0 2>/dev/null)
+  fi
+
+  if (( ${#ai_files[@]} )); then
+    for ai_f in "${ai_files[@]}"; do
+      ai_base=${ai_f##*/}
+      ai_stem=$(sed -E 's/\.appimage$//I; s/[-_.]?(x86_64|amd64|aarch64|linux).*$//I; s/[-_]v?[0-9].*$//' <<<"$ai_base")
+      ai_stem=${ai_stem,,}
+      [[ -n $ai_stem ]] || continue
+      AI_APPS[$ai_stem]=$ai_base
+      AI_APPS[${ai_stem//[[:space:]]/}]=$ai_base
+      AI_APPS[${ai_stem//[[:space:]]/-}]=$ai_base
+    done
+  fi
+}
+
+# Tri-state: 0 = still provided by Pacman/PATH/Flatpak/AppMan/AppImage, 1 = absent, 2 = query failed
+still_provided() {
+  local n=$1 n_base pac_rc=0 failed_src=""
+  pacman_has_exact "$n" || pac_rc=$?
+  if (( pac_rc == 0 )); then
+    printf 'package %s is still installed\n' "$n"
+    return 0
+  elif (( pac_rc != 1 )); then
+    printf 'pacman database query failed for %s\n' "$n"
+    return 2
+  fi
+  if command -v -- "$n" >/dev/null 2>&1; then
+    printf "'%s' is still on your PATH\n" "$n"
+    return 0
+  fi
+
+  n_base=$(sed -E 's/-(bin|git|hg|svn|appimage|nightly|beta|dev|stable)$//' <<<"$n")
+  if [[ -n ${FP_APPS[$n]:-} ]]; then
+    printf 'Flatpak %s is still installed\n' "${FP_APPS[$n]}"
+    return 0
+  elif [[ -n $n_base && -n ${FP_APPS[$n_base]:-} ]]; then
+    printf 'Flatpak %s is still installed\n' "${FP_APPS[$n_base]}"
+    return 0
+  fi
+  if [[ -n ${AM_APPS[$n]:-} ]]; then
+    printf 'AppMan app %s is still installed\n' "${AM_APPS[$n]}"
+    return 0
+  elif [[ -n $n_base && -n ${AM_APPS[$n_base]:-} ]]; then
+    printf 'AppMan app %s is still installed\n' "${AM_APPS[$n_base]}"
+    return 0
+  fi
+  if [[ -n ${AI_APPS[$n]:-} ]]; then
+    printf 'AppImage %s is still present\n' "${AI_APPS[$n]}"
+    return 0
+  elif [[ -n $n_base && -n ${AI_APPS[$n_base]:-} ]]; then
+    printf 'AppImage %s is still present\n' "${AI_APPS[$n_base]}"
+    return 0
+  fi
+
+  if (( FP_QUERY_ERR || AM_QUERY_ERR )); then
+    (( FP_QUERY_ERR )) && failed_src+="Flatpak "
+    (( AM_QUERY_ERR )) && failed_src+="AppMan "
+    printf '%squery failed; preserving candidate %s for safety\n' "$failed_src" "$n"
+    return 2
+  fi
+  return 1
+}
+
+# Build deduplicated list of all XDG and Flatpak application desktop directories.
+collect_desktop_app_dirs() {
+  local user_data_dir=$1 xdg_dirs entry dir real_dir
+  local -a raw_dirs=() xdg_arr=()
+  local -A seen_dirs=()
+
+  [[ -n $user_data_dir ]] && raw_dirs+=("$user_data_dir/applications")
+  raw_dirs+=("$HOME_REAL/.local/share/applications")
+  raw_dirs+=("$HOME_REAL/.local/share/flatpak/exports/share/applications")
+
+  xdg_dirs=${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
+  IFS=':' read -ra xdg_arr <<<"$xdg_dirs"
+  for entry in "${xdg_arr[@]}"; do
+    [[ -n $entry ]] && raw_dirs+=("${entry%/}/applications")
+  done
+
+  raw_dirs+=(
+    /usr/share/applications
+    /usr/local/share/applications
+    /var/lib/flatpak/exports/share/applications
+  )
+
+  for dir in "${raw_dirs[@]}"; do
+    [[ -d $dir ]] || continue
+    real_dir=$(readlink -f -- "$dir" 2>/dev/null) || continue
+    [[ -n ${seen_dirs[$real_dir]:-} ]] && continue
+    seen_dirs[$real_dir]=1
+    printf '%s\0' "$real_dir"
+  done
+}
+
+# ------------------------------------------------------------ leftover scan
+scan_dir() {
+  local dir=$1 kind=$2 real_dir path e k b n
+  if [[ $kind == home ]]; then
+    real_dir=$HOME_REAL
+  else
+    real_dir=$(safe_xdg_dir "$dir") || return 0
+  fi
+
+  if [[ $kind == xdg ]]; then
+    while IFS= read -r -d '' path; do
+      [[ ! -L $path && ( -f $path || -d $path ) ]] || continue
+      is_protected_path "$path" && continue
+      e=${path##*/}
+      k=${e,,}
+      k=${k%.conf}; k=${k%.ini}; k=${k%.toml}; k=${k%.json}; k=${k%.yaml}; k=${k%.yml}; b=$k
+      if [[ -n ${WANT[$k]:-} || -n ${WANT[$b]:-} ]]; then FOUND+=("$path"); continue; fi
+      for n in "${!WANT[@]}"; do
+        (( ${#n} >= 4 )) || continue
+        if [[ $k == "$n"_* || $k == "$n"-* ]]; then REL+=("$path"); break; fi
+      done
+    done < <(
+      find "$real_dir" -xdev -mindepth 1 -maxdepth 3 \
+        \( -type d \( -iname Trash -o -iname lost+found -o -iname Downloads -o -iname Documents -o -iname Pictures -o -iname Videos -o -iname Music -o -iname Desktop \) -prune \) -o \
+        \( \( -type d -o -type f \) -print0 \) 2>/dev/null
+    )
+    return 0
+  fi
+
+  while IFS= read -r -d '' path; do
+    [[ ! -L $path && ( -f $path || -d $path ) ]] || continue
+    e=${path##*/}
+    k=${e,,}
+    case $kind in
+      home)
+        [[ $e == .* ]] || continue
+        is_protected_home_entry "$e" && continue
+        k=${k#.}; b=${k%rc} ;;
+      autostart)
+        k=${k%.desktop}; b=$k ;;
+      *) continue ;;
+    esac
+    if [[ -n ${WANT[$k]:-} || -n ${WANT[$b]:-} ]]; then FOUND+=("$path"); continue; fi
+    for n in "${!WANT[@]}"; do
+      (( ${#n} >= 4 )) || continue
+      if [[ $k == "$n"_* || $k == "$n"-* ]]; then REL+=("$path"); break; fi
+    done
+  done < <(find "$real_dir" -xdev -mindepth 1 -maxdepth 1 \( -type d -o -type f \) -print0 2>/dev/null)
+}
+
+scan_leftovers() {
+  local n why sp_rc
+  FOUND=(); REL=(); SKIPPED=(); WANT=(); SCAN_ERR=0
+  refresh_cross_source_cache
+  for n in "$@"; do
+    n=${n,,}
+    valid_name "$n" || continue
+    is_generic "$n" && continue
+    sp_rc=0
+    why=$(still_provided "$n") || sp_rc=$?
+    if (( sp_rc == 0 )); then
+      SKIPPED+=("$n: $why")
+      continue
+    elif (( sp_rc != 1 )); then
+      SCAN_ERR=1
+      printf 'pkgclean: warning: skipping candidate '\''%s'\'' (%s)\n' "$n" "${why:-package-source query failed}" >&2
+      SKIPPED+=("$n: ${why:-package-source query failed} (skipped for safety)")
+      continue
+    fi
+    WANT[$n]=1
+  done
+  (( ${#WANT[@]} )) || return 0
+  scan_dir "$HOME_REAL" home
+  scan_dir "${XDG_CONFIG_HOME:-$HOME_REAL/.config}" xdg
+  scan_dir "${XDG_CACHE_HOME:-$HOME_REAL/.cache}" xdg
+  scan_dir "${XDG_DATA_HOME:-$HOME_REAL/.local/share}" xdg
+  scan_dir "${XDG_STATE_HOME:-$HOME_REAL/.local/state}" xdg
+  scan_dir "${XDG_CONFIG_HOME:-$HOME_REAL/.config}/autostart" autostart
+  if (( ${#FOUND[@]} )); then
+    mapfile -d '' -t FOUND < <(printf '%s\0' "${FOUND[@]}" | sort -zu)
+  fi
+  if (( ${#REL[@]} )); then
+    mapfile -d '' -t REL < <(printf '%s\0' "${REL[@]}" | sort -zu)
+  fi
+}
+
+remove_path() {
+  local p=$1 real_p dp tried_trash=0
+  dp=$(disp_path "$p")
+  [[ ! -L $p ]] || { note "  refusing to touch symlink: $dp"; return 1; }
+  [[ -f $p || -d $p ]] || { note "  refusing to touch non-regular/non-directory path: $dp"; return 1; }
+  real_p=$(readlink -f -- "$p" 2>/dev/null) || { note "  cannot resolve path: $dp"; return 1; }
+  if [[ $p != "$HOME_REAL"/* || $real_p != "$HOME_REAL"/* ]] || is_protected_path "$real_p" || is_protected_top_level_target "$real_p"; then
+    note "  refusing to touch $dp (outside HOME or inside a protected personal/sensitive folder)"
+    return 1
+  fi
+  if is_or_contains_mount "$real_p"; then
+    note "  refusing to touch $dp (on a mounted filesystem or contains a nested mount)"
+    return 1
+  fi
+  if (( DRY )); then
+    printf '  [dry-run] would %s %s\n' "$( (( HARD )) && printf 'permanently delete' || printf 'move to trash' )" "$dp"
+    return 0
+  fi
+  if (( HARD )); then
+    if rm -rf -- "$p"; then note "  deleted permanently: $dp"; return 0; else note "  could not delete $dp"; return 1; fi
+  fi
+  if command -v trash-put >/dev/null 2>&1; then
+    tried_trash=1
+    if trash-put -- "$p" 2>/dev/null; then
+      note "  moved to trash (trash-cli): $dp"
+      return 0
+    fi
+    if [[ ! -e $p ]]; then
+      note "  warning: trash-put returned an error, and $dp no longer exists (check Trash manually)"
+      return 1
+    fi
+    note "  trash-put failed for $dp; trying gio trash..."
+  fi
+  if command -v gio >/dev/null 2>&1; then
+    tried_trash=1
+    if gio trash -- "$p" 2>/dev/null; then
+      note "  moved to trash (gio): $dp"
+      return 0
+    fi
+    if [[ ! -e $p ]]; then
+      note "  warning: gio trash returned an error, and $dp no longer exists (check Trash manually)"
+      return 1
+    fi
+    note "  gio trash failed for $dp"
+  fi
+  if (( tried_trash )); then
+    note "  could not trash $dp (left untouched)"
+  else
+    note "  refused to delete $dp (neither trash-put nor gio found; install trash-cli or pass --rm)"
+  fi
+  return 1
+}
+
+# Optional arg $1=1 enables live PACMAN_LOCK checks before every prompt and removal.
+# Returns 0 if completed cleanly, 2 if user quit, no TTY, lock appeared, or any removal failed.
+review_found() {
+  local guard_lock=${1:-0} item label p dp size ans tag dir_tag prompt all=0 had_err=0 s
+  local -a items=()
+  local -A batch_seen=()
+
+  for s in "${SKIPPED[@]}"; do note "  skipped $s"; done
+  for p in "${FOUND[@]}"; do
+    [[ -z $p || -n ${SESSION_SEEN[$p]:-} || -n ${batch_seen[$p]:-} ]] && continue
+    batch_seen[$p]=1
+    items+=("exact|$p")
+  done
+  for p in "${REL[@]}"; do
+    [[ -z $p || -n ${SESSION_SEEN[$p]:-} || -n ${batch_seen[$p]:-} ]] && continue
+    batch_seen[$p]=1
+    items+=("similar|$p")
+  done
+  if (( ${#items[@]} == 0 )); then note "  nothing left in your home folder."; return 0; fi
+
+  for item in "${items[@]}"; do
+    if (( guard_lock )) && pacman_locked; then
+      note "  Pacman transaction started; stopping review safely (remaining items kept pending)."
+      return 2
+    fi
+
+    label=${item%%|*}; p=${item#*|}
+    [[ ! -L $p && ( -f $p || -d $p ) ]] || continue
+    dp=$(disp_path "$p")
+    tag=""; dir_tag=""
+    [[ -d $p ]] && dir_tag=" [directory - may contain user files]"
+    if [[ $label == similar ]]; then tag=" [similar name - check it]"; all=0; fi
+    size=$(du -xsh -- "$p" 2>/dev/null | cut -f1)
+
+    if (( DRY )); then
+      note "  [dry-run] candidate: $dp (${size:-?})${dir_tag}${tag}"
+      SESSION_SEEN[$p]=1
+      continue
+    fi
+
+    if (( all )) && [[ $label == exact ]]; then
+      ans=y
+    else
+      if [[ $label == exact ]]; then
+        prompt="  Remove $dp (${size:-?})${dir_tag}? [y/N/a=all exact/q=quit] "
+      else
+        prompt="  Remove $dp (${size:-?})${dir_tag}${tag}? [y/N/q=quit] "
+      fi
+      ans=$(ask "$prompt")
+    fi
+
+    if [[ $ans == "__NO_TTY__" ]]; then
+      note "  no interactive terminal; leaving review incomplete."
+      return 2
+    fi
+
+    if (( guard_lock )) && pacman_locked; then
+      note "  Pacman transaction started during prompt; stopping review safely (remaining items kept pending)."
+      return 2
+    fi
+
+    case ${ans,,} in
+      y|yes)
+        if (( guard_lock )) && pacman_locked; then
+          note "  Pacman transaction started; aborting removal (remaining items kept pending)."
+          return 2
+        fi
+        if remove_path "$p"; then SESSION_SEEN[$p]=1; else had_err=1; fi ;;
+      a|all)
+        if [[ $label == exact ]]; then
+          if (( guard_lock )) && pacman_locked; then
+            note "  Pacman transaction started; aborting removal (remaining items kept pending)."
+            return 2
+          fi
+          all=1
+          if remove_path "$p"; then SESSION_SEEN[$p]=1; else had_err=1; fi
+        else
+          note "  'a' only applies to exact matches; kept $dp"
+          SESSION_SEEN[$p]=1
+        fi ;;
+      q|quit)
+        note "  stopped (remaining items kept pending)."
+        return 2 ;;
+      *)
+        note "  kept $dp"
+        SESSION_SEEN[$p]=1 ;;
+    esac
+  done
+  (( had_err )) && return 2
+  return 0
+}
+
+# ---------------------------------------------------------------- pacman/AUR
+shorten() {
+  local -a w
+  read -ra w <<<"$1"
+  if (( ${#w[@]} > 4 )); then
+    printf '%s %s %s %s (+%d more)' "${w[@]:0:4}" $(( ${#w[@]} - 4 ))
+  else
+    printf '%s' "$1"
+  fi
+}
+
+# Lists finalized (*.ready) pending record IDs (sorted).
+# Recognizes safe in-flight .tmp.* files separately without transient permission warnings.
+# Returns: 0 = safe (or directory genuinely absent), 2 = unsafe/unreadable dir, 3 = invalid record(s) skipped.
+pending_list() {
+  local st=0 bad=0 f bn
+  local -a valid_ids=()
+  validate_pending_dir_reader || st=$?
+  (( st == 1 )) && return 0
+  (( st == 0 )) || return 2
+
+  while IFS= read -r -d '' f; do
+    bn=${f##*/}
+    if [[ $bn == .tmp.* ]]; then
+      if ! staging_tmp_safe "$f"; then
+        printf 'pkgclean: warning: unsafe temporary file in pending dir: %s\n' "$(disp_path "$f")" >&2
+        bad=1
+      fi
+      continue
+    fi
+    if [[ $bn == *.pre ]]; then
+      if ! pending_file_safe "$f"; then
+        printf 'pkgclean: warning: unsafe or unreadable staged record: %s\n' "$(disp_path "$f")" >&2
+        bad=1
+      fi
+      continue
+    fi
+    [[ $bn == *.ready ]] || continue
+    if pending_file_safe "$f"; then
+      valid_ids+=("$bn")
+    else
+      printf 'pkgclean: warning: skipping unsafe or unreadable pending record: %s\n' "$(disp_path "$f")" >&2
+      bad=1
+    fi
+  done < <(find "$PENDING_DIR" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | sort -z)
+
+  if (( ${#valid_ids[@]} )); then
+    printf '%s\n' "${valid_ids[@]}"
+  fi
+  (( bad )) && return 3
+  return 0
+}
+
+mark_id_seen() {
+  local id=$1
+  (( DRY )) && return 0
+  ensure_state_dir || return 1
+  if ! grep -qxF -- "$id" "$STATE_DIR/seen" 2>/dev/null; then
+    printf '%s\n' "$id" >>"$STATE_DIR/seen" 2>/dev/null || {
+      printf 'pkgclean: error: failed to update seen file: %s\n' "$(disp_path "$STATE_DIR/seen")" >&2
+      return 1
+    }
+  fi
+  return 0
+}
+
+preview_removal() {
+  local pkg=$1 p opt
+  local -a will=()
+  mapfile -t will < <(pacman -Rsp --print-format '%n' -- "$pkg" 2>/dev/null)
+  if (( ${#will[@]} == 0 && ! DRY )); then
+    mapfile -t will < <(sudo pacman -Rsp --print-format '%n' -- "$pkg" 2>/dev/null)
+  fi
+  (( ${#will[@]} )) || return 0
+  note "pacman will remove: ${will[*]}"
+  for p in "${will[@]}"; do
+    [[ $p == "$pkg" ]] && continue
+    opt=$(LC_ALL=C pacman -Qi -- "$p" 2>/dev/null | awk -F' *: *' '/^Optional For/{print $2; exit}')
+    if [[ -n $opt && $opt != None ]]; then
+      printf '  ! %s is an optional dependency of: %s\n    keep it with: sudo pacman -D --asexplicit %s\n' "$p" "$opt" "$p"
+    fi
+  done
+}
+
+report_kept() {
+  local mode=${1:-blocked}
+  shift
+  local dep info real_name reason req opt n=0 shown=0
+  local -A seen_dep=()
+  for dep in "$@"; do
+    [[ -n $dep ]] || continue
+    info=$(LC_ALL=C pacman -Qi -- "$dep" 2>/dev/null) || continue
+    real_name=$(awk -F' *: *' '/^Name/{print $2; exit}' <<<"$info")
+    [[ -n $real_name ]] || real_name=$dep
+    [[ -n ${seen_dep[$real_name]:-} ]] && continue
+    seen_dep[$real_name]=1
+
+    req=$(awk -F' *: *' '/^Required By/{print $2; exit}' <<<"$info")
+    opt=$(awk -F' *: *' '/^Optional For/{print $2; exit}' <<<"$info")
+    if [[ $mode == blocked ]]; then
+      [[ -n $req && $req != None ]] || continue
+    fi
+
+    n=$((n+1))
+    (( shown < KEPT_LIMIT )) || continue
+    reason=$(awk -F' *: *' '/^Install Reason/{print $2; exit}' <<<"$info")
+    reason=${reason/Installed as a dependency for another package/installed as a dependency}
+    reason=${reason/Explicitly installed/explicitly installed by you}
+    printf '  - %s  (%s)\n      required by:  %s\n      optional for: %s\n' \
+      "$real_name" "$reason" "$(shorten "${req:-None}")" "$(shorten "${opt:-None}")"
+    shown=$((shown+1))
+  done
+  if (( ! n )); then
+    if [[ $mode == blocked ]]; then
+      note "  none - no kept dependencies are required by other apps."
+    else
+      note "  none - every dependency in the tree was removed."
+    fi
+  fi
+  (( n > shown )) && note "  ... and $((n - shown)) more (KEPT_LIMIT=999 pkgclean ... shows all)"
+  return 0
+}
+
+print_dep_report() {
+  local pkg=$1 status=$2
+  shift 2
+  note
+  note "=== Final Dependency Report ($pkg) ==="
+  case $status in
+    ok)
+      if (( $# == 0 )); then
+        note "  $pkg had no recorded dependencies."
+      else
+        note "Dependencies kept because other apps require them:"
+        report_kept blocked "$@"
+      fi ;;
+    missing)
+      note "Warning: pactree (pacman-contrib) is not installed; dependency retention could not be checked." ;;
+    failed)
+      note "Warning: pactree failed for '$pkg'; dependency retention could not be verified." ;;
+  esac
+}
+
+rm_pacman() {
+  local pkg=$1 pactree_status="missing" ptree_out first_line id line
+  local before_out="" after_out="" before_st=0 after_st=0 rev_rc=0 rc=0 pac_rc=0 lock_aborted=0
+  local -a deps=() names=() new_ids=() pt_cmd=()
+  declare -A before_pending=()
+
+  valid_pkg "$pkg" || die "'$pkg' is not a valid package name"
+  pacman_has_exact "$pkg" || pac_rc=$?
+  if (( pac_rc == 1 )); then
+    die "pacman package '$pkg' is not installed"
+  elif (( pac_rc != 0 )); then
+    die "could not query pacman database to verify '$pkg'; aborting."
+  fi
+
+  if command -v pactree >/dev/null 2>&1; then
+    if (( DEP_DEPTH > 0 )); then
+      pt_cmd=(pactree -d "$DEP_DEPTH" -u -- "$pkg")
+    else
+      pt_cmd=(pactree -u -- "$pkg")
+    fi
+    if ptree_out=$("${pt_cmd[@]}" 2>/dev/null) && [[ -n $ptree_out ]]; then
+      first_line=$(head -n 1 <<<"$ptree_out")
+      if [[ $first_line == "$pkg" ]]; then
+        mapfile -t deps < <(tail -n +2 <<<"$ptree_out")
+        pactree_status="ok"
+      else
+        pactree_status="failed"
+      fi
+    else
+      pactree_status="failed"
+    fi
+  fi
+
+  mapfile -t names < <(candidate_names "$pkg")
+  preview_removal "$pkg"
+
+  if (( ! DRY )); then
+    before_out=$(pending_list) || before_st=$?
+    while IFS= read -r id; do [[ -n $id ]] && before_pending[$id]=1; done <<<"$before_out"
+  fi
+
+  run sudo pacman -Rns -- "$pkg" || return 1
+  if (( DRY )); then
+    note "[dry-run] would then scan home folders for: ${names[*]}"
+    scan_leftovers "${names[@]}"
+    review_found || rc=$?
+    (( SCAN_ERR && rc == 0 )) && rc=2
+    note "[dry-run] final dependency retention report runs after real removal."
+    return "$rc"
+  fi
+
+  # Collect newly finalized (*.ready) hook records created by this transaction and merge candidates.
+  after_out=$(pending_list) || after_st=$?
+  while IFS= read -r id; do
+    [[ -n $id && -z ${before_pending[$id]:-} ]] || continue
+    if ! pending_file_safe "$PENDING_DIR/$id"; then
+      printf 'pkgclean: warning: unsafe or unreadable new pending record: %s\n' "$(disp_path "$PENDING_DIR/$id")" >&2
+      after_st=3
+      continue
+    fi
+    new_ids+=("$id")
+    while IFS= read -r line; do
+      [[ -n $line ]] && names+=("$line")
+    done <"$PENDING_DIR/$id"
+  done <<<"$after_out"
+
+  if (( before_st == 2 || after_st == 2 )); then
+    note "Warning: pending hook directory failed safety/readability validation; dependency hook records could not be read."
+    rc=2
+  elif (( before_st == 3 || after_st == 3 )); then
+    note "Warning: one or more pending hook records were unsafe or unreadable and skipped."
+    rc=2
+  elif (( ${#new_ids[@]} == 0 )); then
+    note "Note: Pacman hooks did not finalize records for this transaction; leftovers from removed dependencies may be missed."
+  fi
+
+  # Guard the post-uninstall leftover scan and cleanup against concurrent Pacman transactions.
+  if pacman_locked; then
+    note "Warning: another Pacman transaction is in progress ($PACMAN_LOCK exists); skipping leftover scan and leaving hook records pending."
+    lock_aborted=1
+    rc=2
+  else
+    note; note "Leftovers in your home folder:"
+    scan_leftovers "${names[@]}"
+    if (( SCAN_ERR )); then
+      note "Warning: one or more candidates could not be verified against the Pacman database and were skipped."
+      (( rc == 0 )) && rc=2
+    fi
+
+    if pacman_locked; then
+      note "Warning: Pacman transaction started during leftover scan; leaving hook records pending."
+      lock_aborted=1
+      rc=2
+    else
+      review_found 1 || rev_rc=$?
+      if (( rev_rc == 0 && SCAN_ERR == 0 )); then
+        for id in "${new_ids[@]}"; do
+          if pacman_locked; then
+            note "Warning: Pacman transaction started; stopping and leaving remaining hook records pending."
+            lock_aborted=1
+            rc=2
+            break
+          fi
+          if ! mark_id_seen "$id"; then
+            note "Warning: could not mark hook record '$(disp_path "$id")' as seen (left pending)."
+            (( rc == 0 )) && rc=2
+          fi
+        done
+      else
+        (( rev_rc != 0 )) && rc=$rev_rc
+        note "Hook records left pending so you can resume later with: pkgclean review"
+      fi
+    fi
+  fi
+
+  if (( ! lock_aborted )) && command -v paccache >/dev/null 2>&1 && has_tty; then
+    if pacman_locked; then
+      note "Warning: Pacman transaction in progress; skipping optional paccache prompt."
+      (( rc == 0 )) && rc=2
+    else
+      note
+      if [[ $(ask "Clear cached installers of ALL uninstalled packages (paccache -ruk0)? [y/N] ") == [yY]* ]]; then
+        if pacman_locked; then
+          note "Warning: Pacman transaction started; skipping paccache -ruk0."
+          (( rc == 0 )) && rc=2
+        elif ! sudo paccache -ruk0; then
+          note "Warning: paccache -ruk0 failed."
+          (( rc == 0 )) && rc=2
+        fi
+      fi
+    fi
+  fi
+
+  # Always print the final dependency retention report last, even on lock/review/state/cache errors.
+  print_dep_report "$pkg" "$pactree_status" "${deps[@]}"
+  return "$rc"
+}
+
+cmd_inspect_deps() {
+  local pkg=${1:-} ptree_out first_line info reason req opt pac_rc=0
+  local -a deps=()
+  [[ -n $pkg ]] || die "usage: pkgclean inspect-deps PKG"
+  valid_pkg "$pkg" || die "'$pkg' is not a valid package name"
+  pacman_has_exact "$pkg" || pac_rc=$?
+  if (( pac_rc == 1 )); then
+    die "pacman package '$pkg' is not installed"
+  elif (( pac_rc != 0 )); then
+    die "could not query pacman database for '$pkg'"
+  fi
+  info=$(LC_ALL=C pacman -Qi -- "$pkg" 2>/dev/null) || die "could not read package metadata for '$pkg'"
+
+  reason=$(awk -F' *: *' '/^Install Reason/{print $2; exit}' <<<"$info")
+  req=$(awk -F' *: *' '/^Required By/{print $2; exit}' <<<"$info")
+  opt=$(awk -F' *: *' '/^Optional For/{print $2; exit}' <<<"$info")
+
+  note "=== Package: $pkg ==="
+  printf '  Install Reason: %s\n  Required By:    %s\n  Optional For:   %s\n' \
+    "${reason:-unknown}" "${req:-None}" "${opt:-None}"
+
+  note
+  if ! command -v pactree >/dev/null 2>&1; then
+    note "Warning: pactree (pacman-contrib) is not installed; cannot list full dependency tree."
+    return 0
+  fi
+
+  if ptree_out=$(pactree -u -- "$pkg" 2>/dev/null) && [[ -n $ptree_out ]]; then
+    first_line=$(head -n 1 <<<"$ptree_out")
+    if [[ $first_line == "$pkg" ]]; then
+      mapfile -t deps < <(tail -n +2 <<<"$ptree_out")
+      if (( ${#deps[@]} == 0 )); then
+        note "Dependencies: none."
+      else
+        note "Dependency tree (${#deps[@]} packages):"
+        report_kept all "${deps[@]}"
+      fi
+      return 0
+    fi
+  fi
+  note "Warning: pactree failed for '$pkg'."
+  return 1
+}
+
+# ------------------------------------------------------------------- Flatpak
+# Tri-state: 0 = matched (prints IDs), 1 = no match, 2 = query failed / flatpak missing
+flatpak_match_scope() {
+  local scope=$1 q=${2,,} out id nm l found=0
+  command -v flatpak >/dev/null 2>&1 || return 2
+  out=$(flatpak list --app "$scope" --columns=application,name 2>/dev/null) || return 2
+  while IFS=$'\t' read -r id nm; do
+    [[ -n $id ]] || continue
+    l=${id,,}
+    if [[ $l == "$q" || ${nm,,} == "$q" || ${l##*.} == "$q" ]]; then
+      printf '%s\n' "$id"
+      found=1
+    fi
+  done <<<"$out"
+  (( found )) && return 0
+  return 1
+}
+
+# Tri-state: 0 = installed, 1 = not installed, 2 = query failed / flatpak missing
+flatpak_has_exact() {
+  local scope=$1 wanted=$2 out
+  command -v flatpak >/dev/null 2>&1 || return 2
+  out=$(flatpak list --app "$scope" --columns=application 2>/dev/null) || return 2
+  grep -Fxq -- "$wanted" <<<"$out"
+}
+
+rm_flatpak() {
+  local id=$1 scope=$2 other_scope='--system' data_dir dp rc=0 check_rc=0
+  local rc_u=0 rc_s=0 rc_other=0 data_action="offer" size ans
+  valid_pkg "$id" || die "odd Flatpak id: $id"
+
+  flatpak_has_exact "$scope" "$id" || check_rc=$?
+  if (( check_rc == 1 )); then
+    die "Flatpak '$id' is not installed in $scope scope"
+  elif (( check_rc != 0 )); then
+    die "could not query Flatpak ($scope) to verify '$id'; aborting."
+  fi
+  [[ $scope == '--system' ]] && other_scope='--user'
+
+  run flatpak uninstall "$scope" "$id" || return 1
+
+  data_dir="$HOME_REAL/.var/app/$id"
+  dp=$(disp_path "$data_dir")
+  if [[ -d $data_dir && ! -L $data_dir ]]; then
+    if (( DRY )); then
+      flatpak_has_exact "$other_scope" "$id" || rc_other=$?
+      if (( rc_other == 0 )); then
+        data_action="preserve_installed"
+      elif (( rc_other != 1 )); then
+        data_action="preserve_error"
+      fi
+    else
+      flatpak_has_exact --user "$id" || rc_u=$?
+      flatpak_has_exact --system "$id" || rc_s=$?
+      if (( rc_u == 0 || rc_s == 0 )); then
+        data_action="preserve_installed"
+      elif (( rc_u != 1 || rc_s != 1 )); then
+        data_action="preserve_error"
+      fi
+    fi
+
+    case $data_action in
+      preserve_installed)
+        note "Preserving Flatpak data $dp ('$id' is still installed in another Flatpak scope)." ;;
+      preserve_error)
+        note "Error: could not verify whether '$id' remains installed in another Flatpak scope; preserving $dp."
+        rc=2 ;;
+      offer)
+        size=$(du -xsh -- "$data_dir" 2>/dev/null | cut -f1)
+        if (( DRY )); then
+          note "[dry-run] would offer Flatpak data directory: $dp (${size:-?}) [directory - may contain user files]"
+        else
+          ans=$(ask "Remove Flatpak data $dp (${size:-?}) [directory - may contain user files]? [y/N] ")
+          if [[ ${ans,,} == y || ${ans,,} == yes ]]; then
+            if ! remove_path "$data_dir"; then
+              note "Warning: Flatpak app was uninstalled, but its data directory could not be removed."
+              rc=2
+            fi
+          fi
+        fi ;;
+    esac
+  fi
+
+  if (( DRY )); then
+    note "[dry-run] would offer: flatpak uninstall $scope --unused"
+    return "$rc"
+  fi
+  if has_tty && [[ $(ask "Remove unused Flatpak runtimes (flatpak uninstall $scope --unused)? [y/N] ") == [yY]* ]]; then
+    flatpak uninstall "$scope" --unused || rc=2
+  fi
+  return "$rc"
+}
+
+# -------------------------------------------------------------------- AppMan
+strip_ansi() { sed 's/\x1b\[[0-9;]*[A-Za-z]//g'; }
+
+# Tri-state: 0 = installed, 1 = not installed, 2 = query failed / appman missing
+appman_has() {
+  local q=${1,,} out
+  command -v appman >/dev/null 2>&1 || return 2
+  out=$(appman -f --byname 2>/dev/null) || return 2
+  printf '%s\n' "$out" | strip_ansi | awk -v q="$q" '
+    {
+      sub(/^[[:space:]]*[◆•][[:space:]]+/, "")
+      if (tolower($1) == q) { found=1; exit }
+    }
+    END { exit !found }
+  '
+}
+
+rm_appman() {
+  local name=$1 am_rc=0 rc=0
+  valid_pkg "$name" || die "'$name' is not a valid AppMan app name"
+  appman_has "$name" || am_rc=$?
+  if (( am_rc == 1 )); then
+    die "AppMan app '$name' is not installed"
+  elif (( am_rc != 0 )); then
+    die "could not query AppMan to verify '$name'; aborting."
+  fi
+  run appman -r "$name" || return 1
+  if (( DRY )); then
+    note "[dry-run] would then scan home folders for: ${name,,}"
+    scan_leftovers "${name,,}"
+    review_found || rc=$?
+    (( SCAN_ERR && rc == 0 )) && rc=2
+    return "$rc"
+  fi
+  note; note "Leftovers in your home folder:"
+  scan_leftovers "${name,,}"
+  review_found || rc=$?
+  (( SCAN_ERR && rc == 0 )) && rc=2
+  return "$rc"
+}
+
+# ------------------------------------------------------- standalone AppImage
+rm_appimage() {
+  local file=$1 base name d real_d od real_od f icon oicon oreal real_icon real_f
+  local icon_base icon_stem f_base f_stem data_dir app_dir prompt_parts="" rc=0 rev_rc=0
+  local -a desks=() icons=()
+  local -A seen_rm=() removed_desks=() other_icon_names=() other_icon_paths=()
+
+  [[ -f $file && ! -L $file ]] || die "not a regular AppImage file: $(disp_path "$file")"
+  file=$(readlink -f -- "$file")
+  if [[ $file != "$HOME_REAL"/* ]] || is_protected_path "$file" || is_protected_top_level_target "$file" || is_or_contains_mount "$file"; then
+    die "refusing to remove AppImage outside HOME, on a mounted filesystem, or inside a protected/sensitive folder: $(disp_path "$file")"
+  fi
+  seen_rm[$file]=1
+
+  base=${file##*/}
+  name=$(sed -E 's/\.appimage$//I; s/[-_.]?(x86_64|amd64|aarch64|linux).*$//I; s/[-_]v?[0-9].*$//' <<<"$base")
+  name=${name,,}
+
+  if data_dir=$(safe_xdg_dir "${XDG_DATA_HOME:-$HOME_REAL/.local/share}"); then
+    # 1. Find user .desktop launchers whose [Desktop Entry] Exec= references this AppImage.
+    if [[ -d "$data_dir/applications" ]]; then
+      while IFS= read -r -d '' d; do
+        [[ -f $d && ! -L $d ]] || continue
+        desktop_exec_matches_file "$d" "$file" || continue
+        real_d=$(readlink -f -- "$d" 2>/dev/null) || real_d=$d
+        if [[ -z ${seen_rm[$real_d]:-} ]]; then
+          seen_rm[$real_d]=1
+          removed_desks[$d]=1
+          removed_desks[$real_d]=1
+          desks+=("$d")
+        fi
+      done < <(find "$data_dir/applications" -xdev -maxdepth 1 -type f -name '*.desktop' -print0 2>/dev/null)
+    fi
+
+    # 2. Index icons referenced by ALL other launchers across XDG and Flatpak export dirs.
+    if (( ${#desks[@]} > 0 )); then
+      while IFS= read -r -d '' app_dir; do
+        while IFS= read -r -d '' od; do
+          [[ -n ${removed_desks[$od]:-} ]] && continue
+          real_od=$(readlink -f -- "$od" 2>/dev/null) || real_od=$od
+          [[ -n ${removed_desks[$real_od]:-} ]] && continue
+          [[ -r $od ]] || continue
+          oicon=$(desktop_entry_icon "$od")
+          [[ -n $oicon ]] || continue
+          other_icon_names[$oicon]=1
+          if [[ $oicon == /* ]]; then
+            oreal=$(readlink -f -- "$oicon" 2>/dev/null) || oreal=""
+            [[ -n $oreal ]] && other_icon_paths[$oreal]=1
+            icon_base=${oicon##*/}
+            other_icon_names[$icon_base]=1
+            other_icon_names[${icon_base%.*}]=1
+          else
+            other_icon_names[${oicon%.*}]=1
+          fi
+        done < <(find "$app_dir" -maxdepth 2 \( -type f -o -type l \) -name '*.desktop' -print0 2>/dev/null)
+      done < <(collect_desktop_app_dirs "$data_dir")
+
+      # 3. Validate and collect only non-shared icons for the matched launchers.
+      for d in "${desks[@]}"; do
+        icon=$(desktop_entry_icon "$d")
+        [[ -n $icon ]] || continue
+        if [[ $icon == /* ]]; then
+          [[ ! -L $icon ]] || { note "  skipping symlinked icon: $(disp_path "$icon")"; continue; }
+          real_icon=$(readlink -f -- "$icon" 2>/dev/null) || continue
+          if [[ $real_icon != "$HOME_REAL"/* || ! -f $real_icon ]] || is_protected_path "$real_icon" || is_protected_top_level_target "$real_icon" || is_or_contains_mount "$real_icon"; then
+            continue
+          fi
+          icon_base=${real_icon##*/}
+          icon_stem=${icon_base%.*}
+          if [[ -n ${other_icon_paths[$real_icon]:-} || -n ${other_icon_names[$icon]:-} || -n ${other_icon_names[$icon_base]:-} || -n ${other_icon_names[$icon_stem]:-} ]]; then
+            note "  preserving shared icon: $(disp_path "$real_icon")"
+            continue
+          fi
+          if [[ -z ${seen_rm[$real_icon]:-} ]]; then
+            seen_rm[$real_icon]=1
+            icons+=("$real_icon")
+          fi
+        else
+          if ! valid_icon_name "$icon"; then
+            note "  skipping unsafe Icon= value '$(disp_path "$icon")' in $(disp_path "$d")"
+            continue
+          fi
+          icon_stem=${icon%.*}
+          if [[ -n ${other_icon_names[$icon]:-} || -n ${other_icon_names[$icon_stem]:-} ]]; then
+            note "  preserving shared icon name: $(disp_path "$icon")"
+            continue
+          fi
+          if [[ -d "$data_dir/icons" ]]; then
+            while IFS= read -r -d '' f; do
+              [[ -f $f && ! -L $f ]] || continue
+              real_f=$(readlink -f -- "$f" 2>/dev/null) || continue
+              f_base=${real_f##*/}
+              f_stem=${f_base%.*}
+              if [[ -n ${other_icon_paths[$real_f]:-} || -n ${other_icon_names[$f_base]:-} || -n ${other_icon_names[$f_stem]:-} ]]; then
+                note "  preserving shared icon: $(disp_path "$real_f")"
+                continue
+              fi
+              if is_protected_path "$real_f" || is_or_contains_mount "$real_f"; then
+                continue
+              fi
+              if [[ -z ${seen_rm[$real_f]:-} ]]; then
+                seen_rm[$real_f]=1
+                icons+=("$real_f")
+              fi
+            done < <(find "$data_dir/icons" -xdev -type f \( -name "$icon" -o -name "$icon.*" \) -print0 2>/dev/null)
+          fi
+        fi
+      done
+    fi
+  fi
+
+  note "AppImage: $(disp_path "$file")"
+  for d in "${desks[@]}"; do note "  launcher: $(disp_path "$d")"; done
+  for d in "${icons[@]}";  do note "  icon:     $(disp_path "$d")"; done
+  (( ${#desks[@]} )) && prompt_parts+=", its launcher(s)"
+  (( ${#icons[@]} )) && prompt_parts+=" and icon(s)"
+  if (( ! DRY )); then
+    [[ $(ask "Remove the AppImage${prompt_parts}? [y/N] ") == [yY]* ]] || { note "cancelled."; return 0; }
+  fi
+  for d in "$file" "${desks[@]}" "${icons[@]}"; do
+    remove_path "$d" || rc=2
+  done
+  if (( rc != 0 )); then
+    note "Warning: one or more AppImage files, launchers, or icons could not be removed."
+  fi
+  local -a ai_terms=("$name")
+  if [[ $name == *[[:space:]]* ]]; then
+    ai_terms+=("${name//[[:space:]]/}" "${name//[[:space:]]/-}")
+  fi
+  note; note "Leftovers in your home folder (looked for: $(disp_path "${ai_terms[*]}")):"
+  scan_leftovers "${ai_terms[@]}"
+  review_found || rev_rc=$?
+  (( rev_rc != 0 )) && rc=$rev_rc
+  (( SCAN_ERR && rc == 0 )) && rc=2
+  return "$rc"
+}
+
+# ---------------------------------------------------------------- commands
+cmd_rm() {
+  local name=${1:-} pick pac_rc=0 fp_u_out="" fp_s_out="" fp_u_rc=0 fp_s_rc=0 am_rc=0
+  local -a src=() fp_u=() fp_s=()
+  [[ -n $name ]] || die "usage: pkgclean rm NAME|FILE.AppImage"
+  if [[ ${name,,} == *.appimage ]]; then rm_appimage "$name"; return $?; fi
+
+  case $name in
+    pacman:*)         rm_pacman "${name#pacman:}"; return $? ;;
+    flatpak-user:*)   rm_flatpak "${name#flatpak-user:}" --user; return $? ;;
+    flatpak-system:*) rm_flatpak "${name#flatpak-system:}" --system; return $? ;;
+    appman:*)         rm_appman "${name#appman:}"; return $? ;;
+  esac
+
+  valid_pkg "$name" || die "'$(disp_path "$name")' is not a valid package name"
+
+  if command -v pacman >/dev/null 2>&1; then
+    pacman_has_exact "$name" || pac_rc=$?
+    if (( pac_rc == 2 )); then
+      die "Pacman database query failed; cannot safely auto-detect source. Check pacman or use an explicit prefix."
+    elif (( pac_rc == 0 )); then
+      src+=(pacman)
+    fi
+  fi
+
+  if command -v flatpak >/dev/null 2>&1; then
+    fp_u_out=$(flatpak_match_scope --user "$name") || fp_u_rc=$?
+    if (( fp_u_rc == 2 )); then
+      die "Flatpak (--user) query failed; cannot safely auto-detect source. Use an explicit prefix (e.g., pacman:$name) or check Flatpak."
+    elif (( fp_u_rc == 0 )); then
+      mapfile -t fp_u <<<"$fp_u_out"
+      src+=(flatpak-user)
+    fi
+
+    fp_s_out=$(flatpak_match_scope --system "$name") || fp_s_rc=$?
+    if (( fp_s_rc == 2 )); then
+      die "Flatpak (--system) query failed; cannot safely auto-detect source. Use an explicit prefix (e.g., pacman:$name) or check Flatpak."
+    elif (( fp_s_rc == 0 )); then
+      mapfile -t fp_s <<<"$fp_s_out"
+      src+=(flatpak-system)
+    fi
+  fi
+
+  if command -v appman >/dev/null 2>&1; then
+    appman_has "$name" || am_rc=$?
+    if (( am_rc == 2 )); then
+      die "AppMan query failed; cannot safely auto-detect source. Use an explicit prefix (e.g., pacman:$name) or check AppMan."
+    elif (( am_rc == 0 )); then
+      src+=(appman)
+    fi
+  fi
+
+  case ${#src[@]} in
+    0) die "'$name' was not found in pacman/Foreign, Flatpak or AppMan" ;;
+    1) pick=${src[0]} ;;
+    *) note "'$name' exists in: ${src[*]}"
+       pick=$(ask "Remove which one? "); [[ " ${src[*]} " == *" $pick "* ]] || die "cancelled" ;;
+  esac
+
+  case $pick in
+    pacman)         rm_pacman "$name" ;;
+    flatpak-user)   (( ${#fp_u[@]} == 1 )) || die "several user Flatpaks match: ${fp_u[*]} - use the full id"
+                    rm_flatpak "${fp_u[0]}" --user ;;
+    flatpak-system) (( ${#fp_s[@]} == 1 )) || die "several system Flatpaks match: ${fp_s[*]} - use the full id"
+                    rm_flatpak "${fp_s[0]}" --system ;;
+    appman)         rm_appman "$name" ;;
+  esac
+}
+
+cmd_scan() {
+  local rc=0
+  (( $# )) || die "usage: pkgclean scan NAME..."
+  scan_leftovers "$@"
+  review_found || rc=$?
+  (( SCAN_ERR && rc == 0 )) && rc=2
+  return "$rc"
+}
+
+# Returns: 0 = printed integer count, 3 = Pacman transaction in progress/started, 1 = validation/query error
+cmd_pending_count() {
+  local st=0 had_bad=0 f bn id pkg line pac_rc=0
+  local -a all_names=()
+  if pacman_locked; then
+    printf 'pkgclean: Pacman transaction in progress (%s exists).\n' "$PACMAN_LOCK" >&2
+    return 3
+  fi
+  validate_pending_dir_reader || st=$?
+  if (( st == 1 )); then
+    if pacman_locked; then
+      printf 'pkgclean: Pacman transaction started during pending scan (%s exists).\n' "$PACMAN_LOCK" >&2
+      return 3
+    fi
+    echo 0
+    return 0
+  elif (( st != 0 )); then
+    if pacman_locked; then
+      printf 'pkgclean: Pacman transaction started during pending scan (%s exists).\n' "$PACMAN_LOCK" >&2
+      return 3
+    fi
+    return 1
+  fi
+  validate_seen_readonly
+
+  while IFS= read -r -d '' f; do
+    if pacman_locked; then
+      printf 'pkgclean: Pacman transaction started during pending scan (%s exists).\n' "$PACMAN_LOCK" >&2
+      return 3
+    fi
+    bn=${f##*/}
+    if [[ $bn == .tmp.* ]]; then
+      if ! staging_tmp_safe "$f"; then
+        printf 'pkgclean: warning: unsafe temporary file in pending dir: %s\n' "$(disp_path "$f")" >&2
+        had_bad=1
+      fi
+      continue
+    fi
+    [[ $bn == *.ready || $bn == *.pre ]] || continue
+    if ! pending_file_safe "$f"; then
+      printf 'pkgclean: warning: unsafe or unreadable pending record: %s\n' "$(disp_path "$f")" >&2
+      had_bad=1
+      continue
+    fi
+    id=$bn
+    [[ -n $SEEN_FILE ]] && grep -qxF -- "$id" "$SEEN_FILE" && continue
+    pkg=$(pending_id_to_pkg "$id")
+    pac_rc=0
+    pacman_has_exact "$pkg" || pac_rc=$?
+    if (( pac_rc == 0 )); then
+      continue
+    elif (( pac_rc != 1 )); then
+      printf 'pkgclean: warning: pacman query failed while checking pending record for %s\n' "$pkg" >&2
+      had_bad=1
+      continue
+    fi
+    while IFS= read -r line; do
+      [[ -n $line ]] && all_names+=("$line")
+    done <"$f"
+  done < <(find "$PENDING_DIR" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | sort -z)
+
+  if (( ${#all_names[@]} > 0 )); then
+    if pacman_locked; then
+      printf 'pkgclean: Pacman transaction started during pending scan (%s exists).\n' "$PACMAN_LOCK" >&2
+      return 3
+    fi
+    scan_leftovers "${all_names[@]}"
+    (( SCAN_ERR )) && had_bad=1
+  fi
+
+  # Recheck lock immediately before returning validation-error status OR printing final count.
+  if pacman_locked; then
+    printf 'pkgclean: Pacman transaction started during pending scan (%s exists).\n' "$PACMAN_LOCK" >&2
+    return 3
+  fi
+  if (( had_bad )); then
+    return 1
+  fi
+  if (( ${#all_names[@]} == 0 )); then
+    echo 0
+    return 0
+  fi
+  printf '%d\n' $(( ${#FOUND[@]} + ${#REL[@]} ))
+}
+
+cmd_review() {
+  local st=0 had_bad=0 f bn id pkg p unseen any=0 rc=0 pac_rc=0 ans
+  local -a names=() stale_pre=()
+
+  # Initial global Pacman lock guard.
+  if pacman_locked; then
+    note "Pacman transaction in progress ($PACMAN_LOCK exists); leaving all pending records untouched."
+    note "Run 'pkgclean review' again after the Pacman transaction finishes."
+    return 2
+  fi
+
+  validate_pending_dir_reader || st=$?
+  (( st == 1 )) && { note "nothing recorded yet."; return 0; }
+  (( st == 0 )) || return 1
+  validate_seen_readonly
+
+  # Pass 1: Process finalized (*.ready) records and collect unseen stale *.pre records.
+  while IFS= read -r -d '' f; do
+    if pacman_locked; then
+      note "Pacman transaction started during review; stopping and leaving remaining records pending."
+      return 2
+    fi
+    bn=${f##*/}
+    if [[ $bn == .tmp.* ]]; then
+      if ! staging_tmp_safe "$f"; then
+        printf 'pkgclean: warning: unsafe temporary file in pending dir: %s\n' "$(disp_path "$f")" >&2
+        had_bad=1
+      fi
+      continue
+    fi
+    if [[ $bn == *.pre ]]; then
+      if ! pending_file_safe "$f"; then
+        printf 'pkgclean: warning: skipping unsafe or unreadable staged record: %s\n' "$(disp_path "$f")" >&2
+        had_bad=1
+      elif [[ -z $SEEN_FILE ]] || ! grep -qxF -- "$bn" "$SEEN_FILE"; then
+        stale_pre+=("$f")
+      fi
+      continue
+    fi
+    [[ $bn == *.ready ]] || continue
+    if ! pending_file_safe "$f"; then
+      printf 'pkgclean: warning: skipping unsafe or unreadable pending record: %s\n' "$(disp_path "$f")" >&2
+      had_bad=1
+      continue
+    fi
+    id=$bn
+    [[ -n $SEEN_FILE ]] && grep -qxF -- "$id" "$SEEN_FILE" && continue
+    pkg=$(pending_id_to_pkg "$id")
+    pac_rc=0
+    pacman_has_exact "$pkg" || pac_rc=$?
+    if (( pac_rc == 0 )); then
+      if pacman_locked; then
+        note "Pacman transaction started during review; leaving '$pkg' record pending."
+        return 2
+      fi
+      mark_id_seen "$id" || had_bad=1
+      continue
+    elif (( pac_rc != 1 )); then
+      printf 'pkgclean: warning: pacman query failed for %s; leaving record pending.\n' "$pkg" >&2
+      had_bad=1
+      continue
+    fi
+
+    if pacman_locked; then
+      note "Pacman transaction started during review; stopping and leaving '$pkg' record pending."
+      return 2
+    fi
+    mapfile -t names <"$f"
+    scan_leftovers "${names[@]}"
+    (( SCAN_ERR )) && had_bad=1
+
+    unseen=0
+    for p in "${FOUND[@]}" "${REL[@]}"; do
+      [[ -n $p && -z ${SESSION_SEEN[$p]:-} ]] && { unseen=1; break; }
+    done
+    if (( ! unseen )); then
+      if (( SCAN_ERR )); then
+        note "Warning: Pacman database query failed while scanning '$pkg'; leaving record pending."
+        continue
+      fi
+      if pacman_locked; then
+        note "Pacman transaction started during review; leaving '$pkg' record pending."
+        return 2
+      fi
+      mark_id_seen "$id" || had_bad=1
+      continue
+    fi
+
+    if pacman_locked; then
+      note "Pacman transaction started during review; stopping before leftover cleanup (records kept pending)."
+      return 2
+    fi
+    any=1
+    note; note "== $pkg (removed $(date -d "@${id%%.*}" '+%F %R' 2>/dev/null)) =="
+    rc=0
+    review_found 1 || rc=$?
+    if (( rc == 0 )); then
+      if (( SCAN_ERR )); then
+        note "Warning: some candidates for '$pkg' could not be verified; leaving record pending."
+      else
+        if pacman_locked; then
+          note "Pacman transaction started during review; leaving '$pkg' record pending."
+          return 2
+        fi
+        mark_id_seen "$id" || had_bad=1
+      fi
+    else
+      return "$rc"
+    fi
+  done < <(find "$PENDING_DIR" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | sort -z)
+
+  # Pass 2: Conservative recovery for stale *.pre records left by aborted transactions / failed promotions.
+  if (( ${#stale_pre[@]} > 0 )); then
+    for f in "${stale_pre[@]}"; do
+      if pacman_locked; then
+        note "Pacman transaction started during review; deferring remaining stale pre-hook records."
+        return 2
+      fi
+      id=${f##*/}
+      pkg=$(pending_id_to_pkg "$id")
+      pac_rc=0
+      pacman_has_exact "$pkg" || pac_rc=$?
+      if (( pac_rc == 0 )); then
+        if pacman_locked; then
+          note "Pacman transaction started during review; leaving stale '$pkg' record pending."
+          return 2
+        fi
+        # Package is still installed (transaction aborted before removal); dismiss quietly.
+        mark_id_seen "$id" || had_bad=1
+        continue
+      elif (( pac_rc != 1 )); then
+        printf 'pkgclean: warning: pacman query failed for stale record %s; leaving pending.\n' "$pkg" >&2
+        had_bad=1
+        continue
+      fi
+
+      if pacman_locked; then
+        note "Pacman transaction started during review; deferring stale '$pkg' record."
+        return 2
+      fi
+      mapfile -t names <"$f"
+      scan_leftovers "${names[@]}"
+      (( SCAN_ERR )) && had_bad=1
+      unseen=0
+      for p in "${FOUND[@]}" "${REL[@]}"; do
+        [[ -n $p && -z ${SESSION_SEEN[$p]:-} ]] && { unseen=1; break; }
+      done
+      if (( ! unseen )); then
+        if (( SCAN_ERR )); then
+          note "Warning: Pacman database query failed while scanning stale record '$pkg'; leaving pending."
+          continue
+        fi
+        if pacman_locked; then
+          note "Pacman transaction started during review; leaving stale '$pkg' record pending."
+          return 2
+        fi
+        mark_id_seen "$id" || had_bad=1
+        continue
+      fi
+
+      any=1
+      note
+      note "== [STALE PRE-HOOK RECORD] $pkg (staged $(date -d "@${id%%.*}" '+%F %R' 2>/dev/null)) =="
+      note "Note: This record was not finalized by post-hook (aborted transaction or promotion failure)."
+      if (( DRY )); then
+        if pacman_locked; then
+          note "Pacman transaction started during review; stopping dry-run."
+          return 2
+        fi
+        review_found 1 || return $?
+        continue
+      fi
+      ans=$(ask "  Recover and review leftovers for '$pkg'? [y=review / N=defer / s=dismiss / q=quit] ")
+      if [[ $ans == "__NO_TTY__" ]]; then
+        note "  no interactive terminal; leaving stale record pending."
+        return 2
+      fi
+      if pacman_locked; then
+        note "  Pacman transaction started during prompt; leaving stale '$pkg' record pending."
+        return 2
+      fi
+      case ${ans,,} in
+        y|yes)
+          if pacman_locked; then
+            note "  Pacman transaction started; leaving stale '$pkg' record pending."
+            return 2
+          fi
+          rc=0
+          review_found 1 || rc=$?
+          if (( rc == 0 )); then
+            if (( SCAN_ERR )); then
+              note "  Warning: some candidates for '$pkg' could not be verified; leaving stale record pending."
+            else
+              if pacman_locked; then
+                note "  Pacman transaction started; leaving stale '$pkg' record pending."
+                return 2
+              fi
+              mark_id_seen "$id" || had_bad=1
+            fi
+          else
+            return "$rc"
+          fi ;;
+        s|skip|dismiss)
+          if pacman_locked; then
+            note "  Pacman transaction started; leaving stale '$pkg' record pending."
+            return 2
+          fi
+          mark_id_seen "$id" || had_bad=1
+          note "  dismissed stale record for '$pkg'." ;;
+        q|quit)
+          note "  stopped (remaining stale records kept pending)."
+          return 2 ;;
+        *)
+          note "  deferred stale record for '$pkg' (kept pending)." ;;
+      esac
+    done
+  fi
+
+  (( any )) || note "no pending cleanups with leftover folders."
+  (( had_bad )) && return 2
+  return 0
+}
+
+cmd_purge_seen() {
+  local st=0 f bn id rc=0
+  local -a to_purge=()
+  declare -A seen_ids=()
+
+  if pacman_locked; then
+    die "Pacman transaction in progress ($PACMAN_LOCK exists); try again after it finishes."
+  fi
+
+  validate_pending_dir_reader || st=$?
+  (( st == 1 )) && { note "nothing recorded yet."; return 0; }
+  (( st == 0 )) || return 1
+  validate_seen_readonly
+
+  if [[ -z $SEEN_FILE ]]; then
+    note "no already-reviewed hook records to purge."
+    return 0
+  fi
+
+  while IFS= read -r id || [[ -n $id ]]; do
+    id=${id%$'\r'}
+    [[ $id =~ ^[0-9]+\.[A-Za-z0-9][A-Za-z0-9@._+-]*\.[A-Za-z0-9]+\.(ready|pre)$ ]] || continue
+    seen_ids[$id]=1
+  done <"$SEEN_FILE"
+
+  if (( ${#seen_ids[@]} == 0 )); then
+    note "no already-reviewed hook records to purge."
+    return 0
+  fi
+
+  while IFS= read -r -d '' f; do
+    bn=${f##*/}
+    [[ $bn =~ ^[0-9]+\.[A-Za-z0-9][A-Za-z0-9@._+-]*\.[A-Za-z0-9]+\.(ready|pre)$ ]] || continue
+    [[ -n ${seen_ids[$bn]:-} ]] || continue
+    if ! pending_file_safe "$f"; then
+      printf 'pkgclean: warning: skipping unsafe or unreadable pending record: %s\n' "$(disp_path "$f")" >&2
+      rc=2
+      continue
+    fi
+    to_purge+=("$PENDING_DIR/$bn")
+  done < <(find "$PENDING_DIR" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | sort -z)
+
+  if (( ${#to_purge[@]} == 0 )); then
+    note "no already-reviewed records found in $(disp_path "$PENDING_DIR")."
+    return "$rc"
+  fi
+
+  if (( DRY )); then
+    note "[dry-run] would purge ${#to_purge[@]} already-reviewed record(s) from $(disp_path "$PENDING_DIR"):"
+    for f in "${to_purge[@]}"; do
+      note "  $(disp_path "$f")"
+    done
+    return "$rc"
+  fi
+
+  if pacman_locked; then
+    die "Pacman transaction started ($PACMAN_LOCK exists); aborting purge safely."
+  fi
+
+  if [[ $PENDING_DIR == "$FIXED_PENDING_DIR" ]]; then
+    sudo rm -f -- "${to_purge[@]}" || return 1
+  else
+    rm -f -- "${to_purge[@]}" || return 1
+  fi
+
+  note "Purged ${#to_purge[@]} already-reviewed hook record(s) from $(disp_path "$PENDING_DIR")."
+  return "$rc"
+}
+
+cmd_tui() {
+  has_tty || die "interactive TUI requires a terminal (use 'pkgclean --help' for CLI commands)."
+  command -v python3 >/dev/null 2>&1 || die "python3 is required for the interactive TUI."
+  [[ -f $TUI_SCRIPT && ! -L $TUI_SCRIPT ]] || die "TUI script not found or unsafe: $(disp_path "$TUI_SCRIPT")"
+  PKGCLEAN_BIN="$SELF_PATH" exec python3 -B -- "$TUI_SCRIPT"
+}
+
+# ------------------------------------------------------- pacman hook entries
+# Privileged hooks ignore all environment overrides and validate root-owned fixed paths.
+# hook_pre stages *.pre files; hook_post verifies and promotes confirmed removals to *.ready.
+hook_pre() {
+  local t tmp rand dest
+  (( EUID == 0 )) || exit 0
+  PENDING_DIR=$FIXED_PENDING_DIR
+  if ! check_root_dir_safe "$FIXED_PENDING_PARENT" || ! check_root_dir_safe "$PENDING_DIR"; then
+    printf 'pkgclean: warning: pending hook directory (%s) failed safety check; removal hints will not be recorded.\n' "$PENDING_DIR" >&2
+    exit 0
+  fi
+
+  while IFS= read -r t; do
+    valid_pkg "$t" || continue
+    tmp=$(mktemp "$PENDING_DIR/.tmp.${t}.XXXXXX" 2>/dev/null) || {
+      printf 'pkgclean: warning: failed to create temp record for %s\n' "$t" >&2
+      continue
+    }
+    if candidate_names "$t" >"$tmp" && [[ -s $tmp ]]; then
+      if ! chmod 644 -- "$tmp" 2>/dev/null; then
+        printf 'pkgclean: warning: failed to set permissions on temp record for %s; discarding.\n' "$t" >&2
+        rm -f -- "$tmp"
+        continue
+      fi
+      rand=${tmp##*.}
+      dest="$PENDING_DIR/$(date +%s).${t}.${rand}.pre"
+      if ! mv -f -- "$tmp" "$dest" 2>/dev/null; then
+        printf 'pkgclean: warning: failed to stage pre-hook record for %s; discarding.\n' "$t" >&2
+        rm -f -- "$tmp"
+      fi
+    else
+      rm -f -- "$tmp"
+    fi
+  done
+  exit 0
+}
+
+hook_post() {
+  local t pf rec_pkg dir_ok=0 promo_failed=0 pac_rc=0
+  local -a gone=() promoted=()
+  local -A gone_map=() kept_map=() promoted_map=()
+  (( EUID == 0 )) || exit 0
+  PENDING_DIR=$FIXED_PENDING_DIR
+
+  if check_root_dir_safe "$FIXED_PENDING_PARENT" && check_root_dir_safe "$PENDING_DIR"; then
+    dir_ok=1
+  else
+    printf 'pkgclean: warning: pending hook directory (%s) failed safety validation; cleanup records were NOT finalized.\n' "$PENDING_DIR" >&2
+  fi
+
+  while IFS= read -r t; do
+    valid_pkg "$t" || continue
+    pac_rc=0
+    pacman_has_exact "$t" || pac_rc=$?
+    if (( pac_rc == 1 )); then
+      gone+=("$t")
+      gone_map[$t]=1
+    elif (( pac_rc == 0 )); then
+      kept_map[$t]=1
+    else
+      printf 'pkgclean: warning: could not verify removal status of %s in post-hook.\n' "$t" >&2
+    fi
+  done
+
+  if (( dir_ok )); then
+    for pf in "$PENDING_DIR"/*.pre; do
+      [[ -f $pf && ! -L $pf ]] || continue
+      rec_pkg=$(pending_id_to_pkg "${pf##*/}")
+      if [[ -n ${gone_map[$rec_pkg]:-} ]]; then
+        if mv -f -- "$pf" "${pf%.pre}.ready" 2>/dev/null; then
+          if [[ -z ${promoted_map[$rec_pkg]:-} ]]; then
+            promoted_map[$rec_pkg]=1
+            promoted+=("$rec_pkg")
+          fi
+        else
+          printf 'pkgclean: warning: failed to promote pending record %s to .ready\n' "$(disp_path "$pf")" >&2
+          promo_failed=1
+        fi
+      elif [[ -n ${kept_map[$rec_pkg]:-} ]]; then
+        if ! rm -f -- "$pf" 2>/dev/null; then
+          printf 'pkgclean: warning: failed to remove unused staging record %s\n' "$(disp_path "$pf")" >&2
+        fi
+      fi
+    done
+    # Opportunistically prune abandoned .tmp.* staging files older than 24 hours (1440 min).
+    # Actionable *.ready and recoverable *.pre records are preserved until reviewed.
+    find "$PENDING_DIR" -mindepth 1 -maxdepth 1 -type f \
+      -name '.tmp.*' -mmin +1439 -delete 2>/dev/null || true
+  fi
+
+  if (( ${#gone[@]} )); then
+    if (( ! dir_ok )); then
+      printf 'pkgclean: warning: removed %s, but pending directory validation failed so leftover hints were NOT recorded.\n' "${gone[*]}" >&2
+    elif (( promo_failed )); then
+      printf 'pkgclean: warning: removed %s, but some pending records failed to finalize; run "pkgclean review" to inspect or recover stale records.\n' "${gone[*]}" >&2
+    elif (( ${#promoted[@]} )); then
+      printf 'pkgclean: removed %s - run "pkgclean review" to clean leftover app folders in your home\n' "${promoted[*]}"
+    else
+      printf 'pkgclean: warning: removed %s, but no pre-hook records were found to finalize.\n' "${gone[*]}" >&2
+    fi
+  fi
+  exit 0
+}
+
+usage() {
+  cat <<EOF
+pkgclean $VERSION - clean uninstall assistant & interactive TUI for Arch/CachyOS
+
+USAGE
+  pkgclean                              open interactive full-screen app manager (TUI)
+  pkgclean rm NAME|FILE.AppImage        remove an app, clean leftovers, show kept deps
+  pkgclean review                       clean leftovers from prior pacman/paru/yay removals
+  pkgclean scan NAME...                 scan home/XDG folders for leftovers (no uninstall)
+  pkgclean inspect-deps PKG             inspect dependencies of a Pacman/Foreign package
+  pkgclean purge-seen                   delete already-reviewed hook records from /var/lib/pkgclean/pending
+  pkgclean --help | -h                  show this full command reference
+  pkgclean --version | -V               show installed version
+
+NAMING APPS BY SOURCE
+  Pacman / Paru / Yay (all share the Pacman database, incl. foreign/AUR packages):
+    pkgclean rm zen-browser-bin
+    pkgclean rm pacman:zen-browser-bin
+
+  Flatpak (user or system installation):
+    pkgclean rm flatpak-user:org.mozilla.firefox
+    pkgclean rm flatpak-system:org.mozilla.firefox
+
+  AppMan:
+    pkgclean rm appman:firefox
+
+  Standalone AppImage (store inside ~/Applications, not ~/Downloads):
+    pkgclean rm "\$HOME/Applications/Zen/Zen.AppImage"
+
+OPTIONS
+  -n, --dry-run        read-only preview (no sudo, no state writes, no deletions)
+      --rm             permanently delete approved leftovers instead of moving to Trash
+  DEP_DEPTH=0          show full recursive dependency tree (default: 1 = direct deps)
+  KEPT_LIMIT=999       env var to show more than 30 kept dependencies
+
+INTERACTIVE TUI CONTROLS (run 'pkgclean' with no arguments)
+  Up / Down / Wheel    move or scroll through app list
+  Ctrl+Up / Ctrl+Down  enter/extend Selection Mode range (fallback: press 'v')
+  x / Click left col   toggle selection mark on app
+  Esc                  exit Selection Mode (keep selections); 2nd Esc clears selections
+  Tab / Shift+Tab      cycle Source Filter Tabs (All, Pacman, Foreign, Flatpak, AppMan, AppImage)
+  s / S / /            search installed apps (clears selections)
+  o / Click header     cycle sort order (name, size, source)
+  1 / 2 / 3 / a        switch Pacman view: Applications / Explicit + Other / All + Other
+  d                    open System Bloat & Junk Audit
+  t                    open live Theme Manager
+  Enter                confirm uninstall of visible/selected app(s) [keyboard 'y' only]
+  Space / Right-Click  open Action Menu (Dry-Run, Uninstall, --rm, Scan, Deps, Review)
+  r                    run pending Pacman hook reviews
+  q                    quit TUI  (Tip: hold Shift+drag in Kitty to copy text)
+
+SAFETY & TRASH
+  - Leftovers move to Trash by default (trash-put first, then gio trash).
+  - Never silently falls back to permanent deletion unless --rm is explicitly passed.
+  - Flatpak data (~/.var/app/APP_ID) is preserved if the app remains in another scope
+    or if scope verification fails.
+  - Shared AppImage icons across XDG & Flatpak launchers are preserved.
+  - Downloads, Documents, Pictures, Videos, Music, Desktop, Trash, mounted filesystems
+    (including paths inside mounts), symlinks, and sensitive directories (.ssh, .gnupg,
+    .pki, .password-store, shell rc files) are protected.
+  - Best-effort Pacman lock checks pause Pacman removal/review if another Pacman
+    transaction runs (non-atomic; avoid running concurrent Pacman transactions).
+  - Hook record retention: unreviewed *.ready and *.pre records in /var/lib/pkgclean/pending
+    are preserved until reviewed (never auto-expired); abandoned .tmp.* crash files older
+    than 24 hours are pruned during Pacman removals; run 'pkgclean purge-seen' to clear
+    already-reviewed records.
+  - Final dependency retention report (Required By, Optional For, Install Reason)
+    prints at the very end of Pacman removals.
+EOF
+}
+
+main() {
+  local -a args=()
+  while (( $# )); do
+    case $1 in
+      -n|--dry-run) DRY=1 ;;
+      --rm)         HARD=1 ;;
+      -h|--help)    usage; exit 0 ;;
+      -V|--version) echo "pkgclean $VERSION"; exit 0 ;;
+      --hook-pre)   hook_pre ;;
+      --hook-post)  hook_post ;;
+      *)            args+=("$1") ;;
+    esac
+    shift
+  done
+
+  (( EUID != 0 )) || die "do not run pkgclean with sudo; run as your normal user."
+  init_home
+
+  set -- "${args[@]}"
+  if (( $# == 0 )); then
+    if (( DRY || HARD )); then usage; exit 1; fi
+    cmd_tui
+    exit $?
+  fi
+
+  case $1 in
+    rm)            shift; cmd_rm "$@" ;;
+    review)        cmd_review ;;
+    scan)          shift; cmd_scan "$@" ;;
+    inspect-deps)  shift; cmd_inspect_deps "$@" ;;
+    pending-count) cmd_pending_count ;;
+    purge-seen)    cmd_purge_seen ;;
+    *)             usage; exit 1 ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = pkgclean: checking for leftovers
+When = PostTransaction
+Exec = /usr/local/bin/pkgclean --hook-post
+NeedsTargets
