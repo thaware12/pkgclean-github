@@ -1,5 +1,5 @@
 # pkgclean 0.6.2 TUI configuration
-# Drop custom theme files into: /home/codex/.config/pkgclean/themes/*.toml
+# Drop custom theme files into: ~/.config/pkgclean/themes/*.toml
 
 theme = "btop-crimson"
 default_view = "apps"       # apps | explicit | all
