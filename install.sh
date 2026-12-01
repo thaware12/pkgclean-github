@@ -7,6 +7,8 @@ APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 
 (( EUID != 0 )) || { echo "Run with: bash install.sh (not sudo)." >&2; exit 1; }
 command -v pacman >/dev/null 2>&1 || { echo "Error: pacman not found (Arch/CachyOS required)." >&2; exit 1; }
+command -v sudo   >/dev/null 2>&1 || { echo "Error: sudo is required to install dependencies and system files." >&2; exit 1; }
+sudo -v || { echo "Error: working sudo access is required." >&2; exit 1; }
 
 MISSING=()
 command -v python3   >/dev/null 2>&1 || MISSING+=(python)
